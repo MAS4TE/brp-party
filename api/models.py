@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 from pydantic import (
     BaseModel,
+    Field,
     FiniteFloat,
     PositiveFloat,
     ValidationInfo,
@@ -32,7 +33,7 @@ class PowerRequestPayload(BaseModel):
     blockchain_address: str
     # trades of the market clearing the schedule is made up of; their sellers share it
     trade_ids: list[UUID]
-    time_steps: list[datetime]
+    time_steps: list[datetime] = Field(min_length=1)
     eeg: None | list[FiniteFloat] = None
     wholesale: None | list[FiniteFloat] = None
     community: None | list[FiniteFloat] = None
@@ -105,7 +106,7 @@ class ActualSchedulePayload(BaseModel):
     blockchain_address: str
     # trades of this seller the requested schedule was assigned from
     trade_ids: list[UUID]
-    time_steps: list[str]
+    time_steps: list[str] = Field(min_length=1)
     power_rate_w: list[FiniteFloat]
 
     _validate_trade_ids = field_validator("trade_ids")(_check_trade_ids)

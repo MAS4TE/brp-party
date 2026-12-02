@@ -601,8 +601,6 @@ def validate_actual_schedule(
         actual_time_steps = canonical_time_steps(payload.time_steps)
     except ValueError as exc:
         return invalid(None, [str(exc)])
-    if not actual_time_steps:
-        return invalid(None, ["time_steps must not be empty."])
 
     request_id = find_power_request(conn, trade_ids, actual_time_steps[0])
     if request_id is None:
