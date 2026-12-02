@@ -18,7 +18,7 @@ from models import (
     TIME_STEP,
     ActualSchedulePayload,
     MarketResultsPayload,
-    TimeseriesPayload,
+    PowerRequestPayload,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ def canonical_time_steps(time_steps: Sequence[datetime | str]) -> list[str]:
     return canonical
 
 
-def aggregate_power_series(payload: TimeseriesPayload) -> tuple[list[str], list[float]]:
+def aggregate_power_series(payload: PowerRequestPayload) -> tuple[list[str], list[float]]:
     """Sum provided series per timestep and convert aggregated power from kW to W."""
     series_dict = {
         name: getattr(payload, name)
@@ -81,7 +81,7 @@ def is_quarter_hour_aligned(dt: datetime) -> bool:
     return dt.minute % 15 == 0 and dt.second == 0 and dt.microsecond == 0
 
 
-def validate_real_world_test(payload: TimeseriesPayload) -> None:
+def validate_real_world_test(payload: PowerRequestPayload) -> None:
     """Raise ValueError when real-world test constraints are not met."""
     start_time = payload.time_steps[0]
     end_time = payload.time_steps[-1]
@@ -97,147 +97,139 @@ def validate_real_world_test(payload: TimeseriesPayload) -> None:
         raise ValueError("start_time must be more than 15 minutes in the future.")
 
 
-def _ensure_column(
-    conn: sqlite3.Connection, table: str, column: str, col_type: str
-) -> None:
-    """Add `column` to `table` if it doesn't exist yet (idempotent schema migration)."""
-    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-    if column not in existing:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
-        conn.commit()
+# trade_id -> (volume in kWh, c_rate)
+Trades = dict[str, tuple[float, float]]
 
 
-def create_table(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS requested_aggregated_schedules (
-            request_id TEXT,
-            time_steps TEXT,
+def create_tables(conn: sqlite3.Connection) -> None:
+    create_trades_table(conn)
+    conn.executescript("""
+        -- schedule of a buyer, made up of some of its trades
+        CREATE TABLE IF NOT EXISTS power_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            buyer_address TEXT,
+            requested_at TEXT,
+            is_real_world_test INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS power_request_time_steps (
+            power_request_id INTEGER,
+            time_step TEXT,
             power_rate_w REAL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS power_request_trades (
+            power_request_id INTEGER,
+            trade_id TEXT
+        );
+        -- schedules actually driven by the sellers; power_request_id is NULL if the
+        -- report matched no request
+        CREATE TABLE IF NOT EXISTS reported_schedules (
+            power_request_id INTEGER,
+            seller_address TEXT,
+            trade_ids TEXT,
+            time_step TEXT,
+            power_rate_w REAL,
+            missing_energy_wh REAL,
+            received_at TEXT,
+            valid INTEGER,
+            validation_errors TEXT
+        );
     """)
     conn.commit()
-    _ensure_column(conn, "requested_aggregated_schedules", "requested_at", "TEXT")
-    _ensure_column(conn, "requested_aggregated_schedules", "blockchain_address", "TEXT")
-    _ensure_column(
-        conn, "requested_aggregated_schedules", "is_real_world_test", "INTEGER"
-    )
+
+
+def create_trades_table(conn: sqlite3.Connection) -> None:
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS power_request_assignments (
-            request_id TEXT,
-            seller_blockchain_address TEXT,
-            share REAL
-        )
-    """)
-    _ensure_column(conn, "power_request_assignments", "trade_ids", "TEXT")
-    # what the seller's trades allow it to store: capacity and charge/discharge power
-    _ensure_column(conn, "power_request_assignments", "volume_kwh", "REAL")
-    _ensure_column(conn, "power_request_assignments", "max_power_w", "REAL")
-    # market periods whose results a request was assigned from
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS power_request_market_periods (
-            request_id TEXT,
+        CREATE TABLE IF NOT EXISTS trades (
+            trade_id TEXT PRIMARY KEY,
             market_id TEXT,
-            start_time TEXT
+            start_time TEXT,
+            end_time TEXT,
+            buyer_address TEXT,
+            seller_address TEXT,
+            volume_kwh REAL,
+            price REAL,
+            c_rate REAL,
+            received_at TEXT
         )
     """)
     conn.commit()
 
 
-def write_requested_aggregated_schedule_to_db(
-    conn: sqlite3.Connection,
-    df: pd.DataFrame,
-    blockchain_address: str,
-    seller_shares: dict[str, float],
-    seller_trades: dict[str, dict[str, tuple[float, float]]],
-    market_periods: set[tuple[str, str]],
-    is_real_world_test: bool,
+def write_market_results_to_db(
+    conn: sqlite3.Connection, payload: MarketResultsPayload
 ) -> None:
-    """Store the requested schedule, which seller fulfils which share of it (and
-    from which trades) and the market periods the assignment is based on.
+    """Store one row per trade.
 
-    The new schedule replaces the buyer's older requests where they overlap: their
-    time_steps that the new one also covers are deleted, the others stay.
+    A result for a market and delivery period that is already stored (e.g. from a
+    re-run of the simulation) replaces the stored one, also if the new result has
+    no trades. The power requests made up of the old trades are deleted with them,
+    since their assignment is outdated.
     """
-    requested_at = datetime.now(timezone.utc).isoformat()
-    cur = conn.cursor()
-    time_steps = df["time_steps"].tolist()
-    cur.execute(
-        f"""
-        DELETE FROM requested_aggregated_schedules
-        WHERE blockchain_address = ?
-          AND time_steps IN ({", ".join("?" * len(time_steps))})
-        """,
-        (blockchain_address, *time_steps),
-    )
-    if cur.rowcount:
-        logger.info(
-            "New power request of blockchain_address=%s replaces %d time steps of older requests",
-            blockchain_address,
-            cur.rowcount,
+    received_at = datetime.now(timezone.utc).isoformat()
+    start_time, end_time = canonical_time_steps([payload.start_time, payload.end_time])
+    market_period = (payload.market_id, start_time)
+
+    outdated_requests = [
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT DISTINCT rt.power_request_id
+            FROM power_request_trades rt JOIN trades t ON t.trade_id = rt.trade_id
+            WHERE t.market_id = ? AND t.start_time = ?
+            """,
+            market_period,
         )
-    cur.executemany(
+    ]
+    _delete_power_requests(conn, outdated_requests)
+    conn.execute(
+        "DELETE FROM trades WHERE market_id = ? AND start_time = ?",
+        market_period,
+    )
+    conn.executemany(
         """
-        INSERT INTO requested_aggregated_schedules
-        (request_id, time_steps, power_rate_w, requested_at, blockchain_address, is_real_world_test)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO trades
+        (trade_id, market_id, start_time, end_time, buyer_address, seller_address,
+         volume_kwh, price, c_rate, received_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (
-                request_id,
-                time_steps,
-                power_rate_w,
-                requested_at,
-                blockchain_address,
-                is_real_world_test,
+                str(trade.trade_id),
+                payload.market_id,
+                start_time,
+                end_time,
+                trade.buyer_address,
+                trade.seller_address,
+                trade.volume_kwh,
+                trade.price,
+                trade.c_rate,
+                received_at,
             )
-            for request_id, time_steps, power_rate_w in df[
-                ["request_id", "time_steps", "power_rate_w"]
-            ].itertuples(index=False, name=None)
-        ],
-    )
-    request_id = df["request_id"].iloc[0]
-    cur.executemany(
-        """
-        INSERT INTO power_request_assignments
-        (request_id, seller_blockchain_address, share, trade_ids, volume_kwh, max_power_w)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        [
-            (
-                request_id,
-                seller,
-                share,
-                json.dumps(sorted(seller_trades[seller])),
-                *trade_limits(seller_trades[seller]),
-            )
-            for seller, share in seller_shares.items()
-        ],
-    )
-    cur.executemany(
-        """
-        INSERT INTO power_request_market_periods (request_id, market_id, start_time)
-        VALUES (?, ?, ?)
-        """,
-        [
-            (request_id, market_id, start_time)
-            for market_id, start_time in market_periods
+            for trade in payload.trades
         ],
     )
     conn.commit()
 
 
-def find_seller_shares(
+def _delete_power_requests(conn: sqlite3.Connection, request_ids: list[int]) -> None:
+    placeholders = ", ".join("?" * len(request_ids))
+    for table, column in (
+        ("power_request_time_steps", "power_request_id"),
+        ("power_request_trades", "power_request_id"),
+        ("power_requests", "id"),
+    ):
+        conn.execute(
+            f"DELETE FROM {table} WHERE {column} IN ({placeholders})", request_ids
+        )
+
+
+def find_seller_trades(
     conn: sqlite3.Connection,
     buyer_address: str,
     time_steps: list[str],
     trade_ids: Sequence[str],
-) -> tuple[
-    dict[str, float], dict[str, dict[str, tuple[float, float]]], set[tuple[str, str]]
-]:
-    """Sellers of the given trades, with the share of the schedule each of them
-    fulfils (by matched volume of these trades), the trades per seller as
-    (volume in kWh, c_rate),
-    and the market periods (market_id, start_time) the trades come from.
+) -> dict[str, Trades]:
+    """The given trades of the buyer, grouped by seller.
 
     Raises ValueError listing every trade that is unknown, is not a trade of this
     buyer, or whose delivery period does not cover all time_steps.
@@ -246,37 +238,17 @@ def find_seller_shares(
     last_step_end = datetime.fromisoformat(time_steps[-1]) + TIME_STEP
 
     rows = conn.execute(
-        """
-        SELECT market_id, start_time, end_time, matches, COALESCE(c_rate, 1.0)
-        FROM market_results
-        WHERE blockchain_address = ? AND accepted_volume < 0
+        f"""
+        SELECT trade_id, seller_address, volume_kwh, c_rate, start_time, end_time
+        FROM trades
+        WHERE buyer_address = ? AND trade_id IN ({", ".join("?" * len(trade_ids))})
         """,
-        (buyer_address,),
+        (buyer_address, *trade_ids),
     ).fetchall()
-
-    # trade_id -> (seller, volume, c_rate, market period, covers the schedule)
-    buyer_trades: dict[str, tuple[str, float, float, tuple[str, str], bool]] = {}
-    for market_id, start_time, end_time, matches, c_rate in rows:
-        try:
-            is_covered = datetime.fromisoformat(
-                start_time
-            ) <= first_step and last_step_end <= datetime.fromisoformat(end_time)
-        except TypeError:
-            # tz-aware schedule vs. tz-naive market result (or vice versa)
-            is_covered = False
-        for match in json.loads(matches):
-            if "trade_id" in match:
-                buyer_trades[match["trade_id"]] = (
-                    match["blockchain_address"],
-                    match["volume"],
-                    c_rate,
-                    (market_id, start_time),
-                    is_covered,
-                )
+    buyer_trades = {row[0]: row[1:] for row in rows}
 
     errors = []
-    seller_trades: dict[str, dict[str, tuple[float, float]]] = {}
-    market_periods: set[tuple[str, str]] = set()
+    seller_trades: dict[str, Trades] = {}
     for trade_id in trade_ids:
         if trade_id not in buyer_trades:
             errors.append(
@@ -284,28 +256,102 @@ def find_seller_shares(
                 f"blockchain_address {buyer_address!r}."
             )
             continue
-        seller, volume, c_rate, market_period, is_covered = buyer_trades[trade_id]
+        seller, volume, c_rate, start_time, end_time = buyer_trades[trade_id]
+        try:
+            is_covered = datetime.fromisoformat(
+                start_time
+            ) <= first_step and last_step_end <= datetime.fromisoformat(end_time)
+        except TypeError:
+            # tz-aware schedule vs. tz-naive market result (or vice versa)
+            is_covered = False
         if not is_covered:
             errors.append(
                 f"Delivery period of trade {trade_id!r} does not cover the schedule."
             )
             continue
         seller_trades.setdefault(seller, {})[trade_id] = (volume, c_rate)
-        market_periods.add(market_period)
     if errors:
         raise ValueError(" ".join(errors))
+    return seller_trades
 
+
+def seller_shares(seller_trades: dict[str, Trades]) -> dict[str, float]:
+    """Share of the schedule each seller fulfils, by matched volume of its trades."""
     seller_volumes = {
         seller: trade_limits(trades)[0] for seller, trades in seller_trades.items()
     }
     total_volume = sum(seller_volumes.values())
-    seller_shares = {
+    return {
         seller: volume / total_volume for seller, volume in seller_volumes.items()
     }
-    return seller_shares, seller_trades, market_periods
 
 
-def trade_limits(trades: dict[str, tuple[float, float]]) -> tuple[float, float]:
+def write_power_request_to_db(
+    conn: sqlite3.Connection,
+    buyer_address: str,
+    time_steps: list[str],
+    power_rate_w: list[float],
+    trade_ids: Sequence[str],
+    is_real_world_test: bool,
+) -> None:
+    """Store the requested schedule and the trades it is made up of.
+
+    The new schedule replaces the buyer's older requests where they overlap: their
+    time_steps that the new one also covers are deleted, the others stay. Requests
+    left without time_steps are deleted.
+    """
+    cur = conn.cursor()
+    buyer_requests = "SELECT id FROM power_requests WHERE buyer_address = ?"
+    cur.execute(
+        f"""
+        DELETE FROM power_request_time_steps
+        WHERE power_request_id IN ({buyer_requests})
+          AND time_step IN ({", ".join("?" * len(time_steps))})
+        """,
+        (buyer_address, *time_steps),
+    )
+    if cur.rowcount:
+        logger.info(
+            "New power request of blockchain_address=%s replaces %d time steps of older requests",
+            buyer_address,
+            cur.rowcount,
+        )
+        emptied = [
+            row[0]
+            for row in cur.execute(
+                f"""
+                SELECT id FROM ({buyer_requests}) r
+                WHERE NOT EXISTS (SELECT 1 FROM power_request_time_steps s
+                                  WHERE s.power_request_id = r.id)
+                """,
+                (buyer_address,),
+            ).fetchall()
+        ]
+        _delete_power_requests(conn, emptied)
+
+    cur.execute(
+        """
+        INSERT INTO power_requests (buyer_address, requested_at, is_real_world_test)
+        VALUES (?, ?, ?)
+        """,
+        (buyer_address, datetime.now(timezone.utc).isoformat(), is_real_world_test),
+    )
+    request_id = cur.lastrowid
+    cur.executemany(
+        """
+        INSERT INTO power_request_time_steps (power_request_id, time_step, power_rate_w)
+        VALUES (?, ?, ?)
+        """,
+        [(request_id, step, power) for step, power in zip(time_steps, power_rate_w)],
+    )
+    cur.executemany(
+        "INSERT INTO power_request_trades (power_request_id, trade_id) VALUES (?, ?)",
+        [(request_id, trade_id) for trade_id in trade_ids],
+    )
+    conn.commit()
+
+
+def trade_limits(trades: Trades) -> tuple[float, float]:
     """Storage the trades allow: capacity (kWh) and maximum charge/discharge
     power (W), which is the volume times the c_rate of each trade."""
     volume_kwh = sum(volume for volume, _ in trades.values())
@@ -359,6 +405,36 @@ def check_storage_limits(
     return errors
 
 
+def _request_seller_trades(
+    conn: sqlite3.Connection, request_id: int
+) -> dict[str, Trades]:
+    """Trades the request is made up of, grouped by seller."""
+    seller_trades: dict[str, Trades] = {}
+    for trade_id, seller, volume, c_rate in conn.execute(
+        """
+        SELECT t.trade_id, t.seller_address, t.volume_kwh, t.c_rate
+        FROM power_request_trades rt JOIN trades t ON t.trade_id = rt.trade_id
+        WHERE rt.power_request_id = ?
+        """,
+        (request_id,),
+    ):
+        seller_trades.setdefault(seller, {})[trade_id] = (volume, c_rate)
+    return seller_trades
+
+
+def read_requested_schedule(conn: sqlite3.Connection, request_id: int) -> pd.DataFrame:
+    return pd.read_sql_query(
+        """
+        SELECT time_step AS time_steps, power_rate_w
+        FROM power_request_time_steps
+        WHERE power_request_id = ?
+        ORDER BY time_step
+        """,
+        conn,
+        params=(request_id,),
+    )
+
+
 def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[dict]:
     """Schedules assigned to the seller that it has not validly reported yet,
     each scaled to the seller's share.
@@ -366,30 +442,27 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
     Real-world schedules whose last time step is over are left out; simulated ones
     lie in the past on purpose and stay until they are reported.
     """
-    assignments = conn.execute(
+    requests = conn.execute(
         """
-        SELECT a.request_id, a.share, a.trade_ids, (
-            SELECT MAX(r.is_real_world_test) FROM requested_aggregated_schedules r
-            WHERE r.request_id = a.request_id
-        )
-        FROM power_request_assignments a
-        WHERE a.seller_blockchain_address = ?
+        SELECT DISTINCT r.id, r.is_real_world_test
+        FROM power_requests r
+        JOIN power_request_trades rt ON rt.power_request_id = r.id
+        JOIN trades t ON t.trade_id = rt.trade_id
+        WHERE t.seller_address = ?
           AND NOT EXISTS (
-              SELECT 1 FROM actual_schedules s
-              WHERE s.request_id = a.request_id
-                AND s.blockchain_address = a.seller_blockchain_address
+              SELECT 1 FROM reported_schedules s
+              WHERE s.power_request_id = r.id
+                AND s.seller_address = t.seller_address
                 AND s.valid = 1
           )
+        ORDER BY r.id
         """,
         (seller_address,),
     ).fetchall()
 
     open_schedules = []
-    for request_id, share, trade_ids, is_real_world_test in assignments:
+    for request_id, is_real_world_test in requests:
         schedule = read_requested_schedule(conn, request_id)
-        # completely replaced by a newer request of the buyer
-        if schedule.empty:
-            continue
         if is_real_world_test:
             last_step = datetime.fromisoformat(schedule["time_steps"].iloc[-1])
             now = (
@@ -399,10 +472,11 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
             )
             if last_step + TIME_STEP <= now:
                 continue
+        seller_trades = _request_seller_trades(conn, request_id)
+        share = seller_shares(seller_trades)[seller_address]
         open_schedules.append(
             {
-                "request_id": request_id,
-                "trade_ids": json.loads(trade_ids) if trade_ids else [],
+                "trade_ids": sorted(seller_trades[seller_address]),
                 "time_steps": schedule["time_steps"].tolist(),
                 "power_rate_w": (schedule["power_rate_w"] * share).tolist(),
             }
@@ -410,168 +484,38 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
     return open_schedules
 
 
-def read_requested_schedule(conn: sqlite3.Connection, request_id: str) -> pd.DataFrame:
-    requested_schedule = pd.read_sql_query(
-        """
-        SELECT time_steps, power_rate_w
-        FROM requested_aggregated_schedules
-        WHERE request_id = ?
-        """,
-        conn,
-        params=(request_id,),
-    )
-    # Canonicalise the stored side too: rows written before this format existed still
-    # carry pandas' space-separated spelling. Sorting then happens on the canonical
-    # form, which is why the query above needs no ORDER BY.
-    requested_schedule["time_steps"] = canonical_time_steps(
-        requested_schedule["time_steps"].tolist()
-    )
-    return requested_schedule.sort_values("time_steps").reset_index(drop=True)
-
-
-def create_actual_schedules_table(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS actual_schedules (
-            request_id TEXT,
-            time_steps TEXT,
-            power_rate_w REAL,
-            missing_energy_wh REAL,
-            received_at TEXT,
-            valid INTEGER,
-            validation_errors TEXT
-        )
-    """)
-    conn.commit()
-    _ensure_column(conn, "actual_schedules", "missing_energy_wh", "REAL")
-    _ensure_column(conn, "actual_schedules", "blockchain_address", "TEXT")
-
-
-def write_valid_actual_schedule_to_db(
+def write_reported_schedule_to_db(
     conn: sqlite3.Connection,
-    request_id: str,
-    blockchain_address: str,
+    request_id: int | None,
+    payload: ActualSchedulePayload,
     received_at: str,
-    schedule: pd.DataFrame,
-) -> None:
-    """Store one row per timestep, including the per-timestep missing energy."""
-    cur = conn.cursor()
-    cur.executemany(
-        """
-        INSERT INTO actual_schedules
-        (request_id, blockchain_address, time_steps, power_rate_w, missing_energy_wh, received_at, valid, validation_errors)
-        VALUES (?, ?, ?, ?, ?, ?, 1, '[]')
-        """,
-        [
-            (
-                request_id,
-                blockchain_address,
-                time_steps,
-                power_rate_w,
-                missing_energy_wh,
-                received_at,
-            )
-            for time_steps, power_rate_w, missing_energy_wh in schedule[
-                ["time_steps", "power_rate_w", "missing_energy_wh"]
-            ].itertuples(index=False, name=None)
-        ],
-    )
-    conn.commit()
-
-
-def write_invalid_actual_schedule_to_db(
-    conn: sqlite3.Connection,
-    request_id: str,
-    blockchain_address: str,
-    received_at: str,
+    schedule: pd.DataFrame | None,
     errors: list[str],
 ) -> None:
-    """Store a single summary row; there is no valid timeseries to persist per-timestep."""
-    conn.execute(
-        """
-        INSERT INTO actual_schedules
-        (request_id, blockchain_address, time_steps, power_rate_w, missing_energy_wh, received_at, valid, validation_errors)
-        VALUES (?, ?, NULL, NULL, NULL, ?, 0, ?)
-        """,
-        (request_id, blockchain_address, received_at, json.dumps(errors)),
+    """Valid: one row per timestep, including the per-timestep missing energy.
+    Invalid: a single summary row with the validation errors."""
+    common = (
+        request_id,
+        payload.blockchain_address,
+        json.dumps(sorted(str(t) for t in payload.trade_ids)),
     )
-    conn.commit()
-
-
-def create_market_results_table(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS market_results (
-            market_id TEXT,
-            bid_id TEXT,
-            unit_id TEXT,
-            blockchain_address TEXT,
-            start_time TEXT,
-            end_time TEXT,
-            accepted_volume REAL,
-            accepted_price REAL,
-            matches TEXT,
-            received_at TEXT
-        )
-    """)
-    _ensure_column(conn, "market_results", "c_rate", "REAL")
-    conn.commit()
-
-
-def write_market_results_to_db(
-    conn: sqlite3.Connection, payload: MarketResultsPayload
-) -> None:
-    """Store one row per accepted order; the counterparties are kept as JSON.
-
-    A result for a market and delivery period that is already stored (e.g. from a
-    re-run of the simulation) replaces the stored one, also if the new result has
-    no accepted orders. The power requests assigned from the old result are deleted
-    with it, since their assignment is outdated.
-    """
-    received_at = datetime.now(timezone.utc).isoformat()
-    market_period = (payload.market_id, canonical_time_steps([payload.start_time])[0])
-
-    outdated_requests = """
-        SELECT request_id FROM power_request_market_periods
-        WHERE market_id = ? AND start_time = ?
-    """
-    for table in ("requested_aggregated_schedules", "power_request_assignments"):
-        conn.execute(
-            f"DELETE FROM {table} WHERE request_id IN ({outdated_requests})",
-            market_period,
-        )
-    conn.execute(
-        """
-        DELETE FROM power_request_market_periods
-        WHERE request_id IN (SELECT request_id FROM power_request_market_periods
-                             WHERE market_id = ? AND start_time = ?)
-        """,
-        market_period,
-    )
-    conn.execute(
-        "DELETE FROM market_results WHERE market_id = ? AND start_time = ?",
-        market_period,
-    )
+    if schedule is None:
+        rows = [(*common, None, None, None, received_at, 0, json.dumps(errors))]
+    else:
+        rows = [
+            (*common, time_step, power_rate_w, missing_energy_wh, received_at, 1, "[]")
+            for time_step, power_rate_w, missing_energy_wh in schedule[
+                ["time_steps", "power_rate_w", "missing_energy_wh"]
+            ].itertuples(index=False, name=None)
+        ]
     conn.executemany(
         """
-        INSERT INTO market_results
-        (market_id, bid_id, unit_id, blockchain_address, start_time, end_time,
-         accepted_volume, accepted_price, matches, received_at, c_rate)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO reported_schedules
+        (power_request_id, seller_address, trade_ids, time_step, power_rate_w,
+         missing_energy_wh, received_at, valid, validation_errors)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        [
-            (
-                payload.market_id,
-                order.bid_id,
-                order.unit_id,
-                order.blockchain_address,
-                *canonical_time_steps([order.start_time, order.end_time]),
-                order.accepted_volume,
-                order.accepted_price,
-                json.dumps([match.model_dump(mode="json") for match in order.matches]),
-                received_at,
-                order.c_rate,
-            )
-            for order in payload.orders
-        ],
+        rows,
     )
     conn.commit()
 
@@ -606,99 +550,115 @@ def calc_missing_energy_timeseries(
     )
 
 
+def find_power_request(
+    conn: sqlite3.Connection, trade_ids: Sequence[str], first_time_step: str
+) -> int | None:
+    """The request made up of any of these trades that covers first_time_step.
+
+    There is at most one: a trade belongs to exactly one buyer, and a buyer has at
+    most one request per time step, since a newer request replaces older ones.
+    """
+    row = conn.execute(
+        f"""
+        SELECT rt.power_request_id
+        FROM power_request_trades rt
+        JOIN power_request_time_steps s ON s.power_request_id = rt.power_request_id
+        WHERE rt.trade_id IN ({", ".join("?" * len(trade_ids))}) AND s.time_step = ?
+        """,
+        (*trade_ids, first_time_step),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def validate_actual_schedule(
     conn: sqlite3.Connection, payload: ActualSchedulePayload
 ) -> dict:
-    """Validate a fulfiller's actual schedule against the stored requested one.
+    """Validate a seller's actual schedule against its share of the requested one,
+    which is found by the seller's trade_ids and the time_steps.
 
     The payload is already schema-validated by FastAPI/Pydantic. Business-level
-    validation outcomes (no matching request, time_steps mismatch) are returned as
-    ``valid: false`` results; database failures propagate to the caller as exceptions.
+    validation outcomes (no matching request, time_steps mismatch, ...) are returned
+    as ``valid: false`` results; database failures propagate to the caller as
+    exceptions.
 
     On success, a per-timestep timeseries (including missing energy) is persisted.
     On failure, only a single summary row with the validation errors is persisted.
     """
     received_at = datetime.now(timezone.utc).isoformat()
-    request_id = payload.request_id
     seller = payload.blockchain_address
+    trade_ids = sorted(str(t) for t in payload.trade_ids)
 
-    # Compare canonical forms, not raw text: the fulfiller may spell a timestamp
+    def invalid(request_id: int | None, errors: list[str]) -> dict:
+        write_reported_schedule_to_db(
+            conn, request_id, payload, received_at, None, errors
+        )
+        return {"valid": False, "errors": errors}
+
+    # Compare canonical forms, not raw text: the seller may spell a timestamp
     # differently and still mean the same instant. An unparseable timestamp is a
     # validation outcome, not a server error.
     try:
         actual_time_steps = canonical_time_steps(payload.time_steps)
     except ValueError as exc:
-        write_invalid_actual_schedule_to_db(
-            conn, request_id, seller, received_at, [str(exc)]
+        return invalid(None, [str(exc)])
+    if not actual_time_steps:
+        return invalid(None, ["time_steps must not be empty."])
+
+    request_id = find_power_request(conn, trade_ids, actual_time_steps[0])
+    if request_id is None:
+        return invalid(
+            None,
+            [
+                f"No requested schedule found for trade_ids {trade_ids} "
+                f"starting at {actual_time_steps[0]!r}."
+            ],
         )
-        return {"request_id": request_id, "valid": False, "errors": [str(exc)]}
 
-    actual_schedule = pd.DataFrame(
-        {
-            "time_steps": actual_time_steps,
-            "power_rate_w": payload.power_rate_w,
-        }
-    )
-
+    seller_trades = _request_seller_trades(conn, request_id)
     requested_schedule = read_requested_schedule(conn, request_id)
-    share = conn.execute(
-        """
-        SELECT share, trade_ids, volume_kwh, max_power_w FROM power_request_assignments
-        WHERE request_id = ? AND seller_blockchain_address = ?
-        """,
-        (request_id, seller),
-    ).fetchone()
-
-    # check for a matching original schedule before comparing time_steps, since an
-    # empty requested_schedule would otherwise always look like a time_steps mismatch
     errors: list[str] = []
-    if requested_schedule.empty:
-        errors.append(f"No original schedule found for request_id {request_id!r}.")
-    elif share is None:
+    if seller not in seller_trades:
         errors.append(
-            f"request_id {request_id!r} is not assigned to blockchain_address {seller!r}."
+            f"The requested schedule of trade_ids {trade_ids} is not assigned to "
+            f"blockchain_address {seller!r}."
         )
-    elif {str(t) for t in payload.trade_ids} != set(json.loads(share[1] or "[]")):
+    elif trade_ids != sorted(seller_trades[seller]):
         errors.append(
-            f"trade_ids do not match the trades request_id {request_id!r} was "
-            f"assigned to blockchain_address {seller!r} from: expected "
-            f"{json.loads(share[1] or '[]')}, got {[str(t) for t in payload.trade_ids]}."
+            f"trade_ids do not match the trades the schedule was assigned to "
+            f"blockchain_address {seller!r} from: expected "
+            f"{sorted(seller_trades[seller])}, got {trade_ids}."
         )
-    elif (
-        actual_schedule["time_steps"].tolist()
-        != requested_schedule["time_steps"].tolist()
-    ):
+    elif actual_time_steps != requested_schedule["time_steps"].tolist():
         errors.append(
             f"time_steps mismatch: expected {requested_schedule['time_steps'].tolist()}, "
-            f"got {actual_schedule['time_steps'].tolist()}."
+            f"got {actual_time_steps}."
         )
-
     else:
         # not more or faster than the seller's trades allow, whatever was requested;
         # ending non-empty is not an error here, a shortfall shows as missing energy
         errors.extend(
             check_storage_limits(
-                payload.power_rate_w, share[2], share[3], must_end_empty=False
+                payload.power_rate_w,
+                *trade_limits(seller_trades[seller]),
+                must_end_empty=False,
             )
         )
-
     if errors:
-        write_invalid_actual_schedule_to_db(
-            conn, request_id, seller, received_at, errors
-        )
-        return {"request_id": request_id, "valid": False, "errors": errors}
+        return invalid(request_id, errors)
 
     # the seller only has to drive its share of the requested schedule
-    requested_schedule["power_rate_w"] *= share[0]
+    requested_schedule["power_rate_w"] *= seller_shares(seller_trades)[seller]
+    actual_schedule = pd.DataFrame(
+        {"time_steps": actual_time_steps, "power_rate_w": payload.power_rate_w}
+    )
     missing_energy_timeseries = calc_missing_energy_timeseries(
         actual_schedule, requested_schedule
     )
-    write_valid_actual_schedule_to_db(
-        conn, request_id, seller, received_at, missing_energy_timeseries
+    write_reported_schedule_to_db(
+        conn, request_id, payload, received_at, missing_energy_timeseries, []
     )
 
     return {
-        "request_id": request_id,
         "valid": True,
         "errors": [],
         "missing_energy_wh": missing_energy_timeseries["missing_energy_wh"].sum(),

@@ -12,21 +12,18 @@ import logging
 import os
 import secrets
 from typing import Annotated
-from uuid import uuid4
 from contextlib import asynccontextmanager
 import sqlite3
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-import pandas as pd
 
 import util
 from models import (
-    TimeseriesPayload,
+    PowerRequestPayload,
     ActualSchedulePayload,
     MarketResultsPayload,
-    PowerRequestResponse,
     SERIES_NAMES,
 )
 
@@ -53,9 +50,7 @@ util.require_env_vars(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     conn = sqlite3.connect(DB_PATH)
-    util.create_table(conn)
-    util.create_actual_schedules_table(conn)
-    util.create_market_results_table(conn)
+    util.create_tables(conn)
     conn.close()
     yield
 
@@ -90,11 +85,10 @@ def verify_password(
 
 @app.post(
     "/power_request",
-    status_code=status.HTTP_200_OK,
-    response_model=PowerRequestResponse,
+    status_code=status.HTTP_204_NO_CONTENT,
 )
 def power_request(
-    payload: TimeseriesPayload,
+    payload: PowerRequestPayload,
     user: Annotated[str, Depends(verify_password)],
     is_real_world_test: bool = False,
 ):
@@ -130,24 +124,14 @@ def power_request(
     )
 
     time_steps, power_rate_w = util.aggregate_power_series(payload)
-    request_id = str(uuid4())
-    database_df = pd.DataFrame(
-        {
-            "request_id": request_id,
-            "time_steps": time_steps,
-            "power_rate_w": power_rate_w,
-        }
-    )
+    trade_ids = [str(trade_id) for trade_id in payload.trade_ids]
 
     conn = sqlite3.connect(DB_PATH)
     try:
         # only schedules made of the buyer's own trades for this period are accepted
         try:
-            seller_shares, seller_trades, market_periods = util.find_seller_shares(
-                conn,
-                payload.blockchain_address,
-                time_steps,
-                [str(trade_id) for trade_id in payload.trade_ids],
+            seller_trades = util.find_seller_trades(
+                conn, payload.blockchain_address, time_steps, trade_ids
             )
         except ValueError as exc:
             logger.warning("Rejected power request: %s", exc)
@@ -174,13 +158,12 @@ def power_request(
                 detail=" ".join(limit_errors),
             )
 
-        util.write_requested_aggregated_schedule_to_db(
+        util.write_power_request_to_db(
             conn,
-            database_df,
             payload.blockchain_address,
-            seller_shares,
-            seller_trades,
-            market_periods,
+            time_steps,
+            power_rate_w,
+            trade_ids,
             is_real_world_test,
         )
     except HTTPException:
@@ -193,11 +176,10 @@ def power_request(
         conn.close()
 
     logger.info(
-        "Stored power request %s, assigned to sellers: %s",
-        request_id,
-        seller_shares,
+        "Stored power request of blockchain_address=%s, assigned to sellers: %s",
+        payload.blockchain_address,
+        util.seller_shares(seller_trades),
     )
-    return PowerRequestResponse(request_id=request_id)
 
 
 @app.get("/power_request", status_code=status.HTTP_200_OK)
@@ -228,9 +210,9 @@ def actual_schedule(
     user: Annotated[str, Depends(verify_password)],
 ):
     logger.info(
-        "Received actual schedule from user '%s' for request_id=%s with %d time steps",
-        user,
-        payload.request_id,
+        "Received actual schedule from blockchain_address=%s for trade_ids %s with %d time steps",
+        payload.blockchain_address,
+        [str(t) for t in payload.trade_ids],
         len(payload.time_steps),
     )
 
@@ -239,8 +221,8 @@ def actual_schedule(
         result = util.validate_actual_schedule(conn, payload)
     except Exception as e:
         logger.error(
-            "Failed to validate actual schedule for request_id=%s: %s",
-            payload.request_id,
+            "Failed to validate actual schedule of blockchain_address=%s: %s",
+            payload.blockchain_address,
             e,
         )
         conn.rollback()
@@ -249,8 +231,8 @@ def actual_schedule(
         conn.close()
 
     logger.info(
-        "Validated actual schedule for request_id=%s: valid=%s",
-        payload.request_id,
+        "Validated actual schedule of blockchain_address=%s: valid=%s",
+        payload.blockchain_address,
         result["valid"],
     )
     return result
@@ -279,8 +261,8 @@ def market_results(
         )
 
     logger.info(
-        "Received %d accepted orders of market '%s'",
-        len(payload.orders),
+        "Received %d trades of market '%s'",
+        len(payload.trades),
         payload.market_id,
     )
 
@@ -298,4 +280,4 @@ def market_results(
     finally:
         conn.close()
 
-    return {"market_id": payload.market_id, "stored_orders": len(payload.orders)}
+    return {"market_id": payload.market_id, "stored_trades": len(payload.trades)}

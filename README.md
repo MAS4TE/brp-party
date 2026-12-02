@@ -19,19 +19,20 @@ Single FastAPI service for BRP schedule handling.
 
 ## Flow
 
-1. After each market clearing, ASSUME sends the accepted orders, including the
-   counterparties and their blockchain addresses, to `POST /market_results`. The service
-   stores them, so it knows who was awarded how much and with whom.
+1. After each market clearing, ASSUME sends the trades (buyer, seller, volume, each with
+   a `trade_id`) to `POST /market_results`. The service stores them, so it knows who may
+   store how much at whom.
 2. A buyer sends its schedule with its blockchain address and the `trade_ids` it is made up
    of to `POST /power_request`. The service validates and aggregates it, assigns it to the
    sellers of these trades (share by matched volume of these trades; rejected if a trade is
    unknown, not the buyer's or does not cover the period),
-   persists it to SQLite, and returns the `request_id` it assigned.
+   and persists it to SQLite.
 3. The sellers poll `GET /power_request` (e.g. every 30 s) with their blockchain address and
    get their share of every schedule they still have to fulfil.
 4. A seller drives its share and reports the actually driven schedule back to
-   `POST /actual_schedule`. The service validates it against its share of the stored request
-   and returns the validation result synchronously.
+   `POST /actual_schedule`, together with the `trade_ids` and `time_steps` it got. The
+   service finds the request by them, validates the report against the seller's share and
+   returns the validation result synchronously.
 
 ## Setup
 

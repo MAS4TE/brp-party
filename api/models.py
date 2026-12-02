@@ -13,7 +13,6 @@ from pydantic import (
     model_validator,
 )
 
-ALLOWED_SERIES = {"eeg", "wholesale", "community", "home"}
 SERIES_NAMES = ("eeg", "wholesale", "community", "home")
 TIME_STEP = timedelta(minutes=15)
 
@@ -26,7 +25,9 @@ def _check_trade_ids(value: list[UUID]) -> list[UUID]:
     return value
 
 
-class TimeseriesPayload(BaseModel):
+class PowerRequestPayload(BaseModel):
+    """Schedule of a buyer, made up of some of its trades."""
+
     # identifies the buyer; the schedule is assigned to the sellers it was matched with
     blockchain_address: str
     # trades of the market clearing the schedule is made up of; their sellers share it
@@ -87,7 +88,7 @@ class TimeseriesPayload(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _check_at_least_one_series(self) -> "TimeseriesPayload":
+    def _check_at_least_one_series(self) -> "PowerRequestPayload":
         if all(getattr(self, name) is None for name in SERIES_NAMES):
             raise ValueError(
                 f"At least one series must be present ({', '.join(SERIES_NAMES)})."
@@ -95,23 +96,14 @@ class TimeseriesPayload(BaseModel):
         return self
 
 
-class PowerRequestResponse(BaseModel):
-    """Identifier of the accepted power request.
-
-    The fulfiller receives the same ``request_id`` via MQTT and echoes it back in
-    :class:`ActualSchedulePayload`, so the requester needs it to correlate the two.
-    """
-
-    request_id: str
-
-
 class ActualSchedulePayload(BaseModel):
-    """Schedule actually driven by the fulfiller, sent back for validation."""
+    """Schedule actually driven by a seller, sent back for validation.
 
-    request_id: str
+    The requested schedule is found by the seller's trade_ids and the time_steps."""
+
     # identifies the seller; its share of the request is validated
     blockchain_address: str
-    # trades of this seller the request was assigned from
+    # trades of this seller the requested schedule was assigned from
     trade_ids: list[UUID]
     time_steps: list[str]
     power_rate_w: list[FiniteFloat]
@@ -132,37 +124,32 @@ class ActualSchedulePayload(BaseModel):
         return value
 
 
-class MarketResultMatch(BaseModel):
-    """Counterparty an accepted order was matched with in the market clearing."""
+class Trade(BaseModel):
+    """One trade of a market clearing: the buyer may store volume_kwh at the seller."""
 
-    # identical for buyer and seller of the same trade
     trade_id: UUID
-    bid_id: str
-    blockchain_address: str
-    volume: FiniteFloat
+    buyer_address: str
+    seller_address: str
+    volume_kwh: PositiveFloat
     price: FiniteFloat
-
-
-class MarketResultOrder(BaseModel):
-    """One accepted order of the market, with the counterparties it trades with."""
-
-    bid_id: str
-    unit_id: str
-    blockchain_address: str
-    start_time: datetime
-    end_time: datetime
-    accepted_volume: FiniteFloat
-    accepted_price: FiniteFloat
     # charge/discharge power in relation to the volume (1 kWh at c_rate 1 = 1 kW)
     c_rate: PositiveFloat = 1.0
-    matches: list[MarketResultMatch]
 
 
 class MarketResultsPayload(BaseModel):
-    """Accepted orders of one market clearing, sent by ASSUME."""
+    """Trades of one market clearing, sent by ASSUME."""
 
     market_id: str
-    # delivery period of the cleared product, also sent if no order was accepted
+    # delivery period of the cleared product, also sent if nothing was traded
     start_time: datetime
     end_time: datetime
-    orders: list[MarketResultOrder]
+    trades: list[Trade]
+
+    @model_validator(mode="after")
+    def _check_period_and_trade_ids(self) -> "MarketResultsPayload":
+        if self.start_time >= self.end_time:
+            raise ValueError("start_time must be before end_time.")
+        trade_ids = [trade.trade_id for trade in self.trades]
+        if len(set(trade_ids)) != len(trade_ids):
+            raise ValueError("trade_ids must not contain duplicates.")
+        return self
