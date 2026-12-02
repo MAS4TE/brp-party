@@ -25,14 +25,16 @@ Single FastAPI service for BRP schedule handling.
 2. A buyer sends its schedule with its blockchain address and the `trade_ids` it is made up
    of to `POST /power_request`. The service validates and aggregates it, assigns it to the
    sellers of these trades (share by matched volume of these trades; rejected if a trade is
-   unknown, not the buyer's or does not cover the period),
-   and persists it to SQLite.
+   unknown, not the buyer's or does not cover the period), and persists it to SQLite.
+   The buyer has one valid schedule value per time step: it may send its schedule in parts
+   and change it until 15 minutes before a time step starts (real world); the answer names
+   the first time step taken over (`accepted_from`).
 3. The sellers poll `GET /power_request` (e.g. every 30 s) with their blockchain address and
-   get their share of every schedule they still have to fulfil.
+   get their share of every valid time step they have not reported yet.
 4. A seller drives its share and reports the actually driven schedule back to
-   `POST /actual_schedule`, together with the `trade_ids` and `time_steps` it got. The
-   service finds the request by them, validates the report against the seller's share and
-   returns the validation result synchronously.
+   `POST /actual_schedule`, together with its `trade_ids`, in one or several reports. The
+   service measures every time step against the seller's share of the schedule valid at
+   that time step and returns the validation result synchronously.
 
 ## Setup
 

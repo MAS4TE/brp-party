@@ -83,33 +83,41 @@ def verify_password(
     return credentials.username
 
 
-@app.post(
-    "/power_request",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
+@app.post("/power_request", status_code=status.HTTP_200_OK)
 def power_request(
     payload: PowerRequestPayload,
     user: Annotated[str, Depends(verify_password)],
     is_real_world_test: bool = False,
 ):
-    start_time = payload.time_steps[0]
-    end_time = payload.time_steps[-1]
+    """Set the buyer's schedule for the time steps of the payload.
+
+    The buyer has one valid value per time step; the request replaces it where it
+    may still be changed. Real world: time steps starting within the next 15 minutes
+    are fixed and skipped. Answers the first time step that was taken over.
+    """
     logger.info(
         "Received power request from user '%s' with %d time steps (%s to %s)",
         user,
         len(payload.time_steps),
-        start_time.isoformat(),
-        end_time.isoformat(),
+        payload.time_steps[0].isoformat(),
+        payload.time_steps[-1].isoformat(),
     )
 
-    if is_real_world_test:
-        try:
-            util.validate_real_world_test(payload)
-        except ValueError as exc:
-            logger.warning("Rejected power request: %s", exc)
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-            )
+    def reject(detail: str):
+        logger.warning("Rejected power request: %s", detail)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail
+        )
+
+    try:
+        first = util.first_changeable_step(payload.time_steps, is_real_world_test)
+    except ValueError as exc:
+        reject(str(exc))
+    if first is None:
+        reject(
+            "All time_steps start within the next 15 minutes or are over, "
+            "none of them can be changed any more."
+        )
 
     series_dict = {
         ts_name: getattr(payload, ts_name)
@@ -124,39 +132,38 @@ def power_request(
     )
 
     time_steps, power_rate_w = util.aggregate_power_series(payload)
+    if first:
+        logger.info(
+            "Skipped %d fixed time steps of blockchain_address=%s, taking over from %s",
+            first,
+            payload.blockchain_address,
+            time_steps[first],
+        )
+    time_steps, power_rate_w = time_steps[first:], power_rate_w[first:]
     trade_ids = [str(trade_id) for trade_id in payload.trade_ids]
 
     conn = sqlite3.connect(DB_PATH)
     try:
         # only schedules made of the buyer's own trades for this period are accepted
         try:
-            seller_trades = util.find_seller_trades(
+            seller_trades, period = util.find_seller_trades(
                 conn, payload.blockchain_address, time_steps, trade_ids
             )
         except ValueError as exc:
-            logger.warning("Rejected power request: %s", exc)
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-            )
+            reject(str(exc))
 
-        # the buyer must not store more or faster than its trades allow
-        limit_errors = util.check_storage_limits(
+        # the buyer must not store more or faster than its trades allow, checked on
+        # the schedule as it would be valid with the new time steps
+        limit_errors = util.check_buyer_schedule(
+            conn,
+            payload.blockchain_address,
+            time_steps,
             power_rate_w,
-            *util.trade_limits(
-                {
-                    trade_id: trade
-                    for trades in seller_trades.values()
-                    for trade_id, trade in trades.items()
-                }
-            ),
-            must_end_empty=True,
+            seller_trades,
+            period,
         )
         if limit_errors:
-            logger.warning("Rejected power request: %s", " ".join(limit_errors))
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=" ".join(limit_errors),
-            )
+            reject(" ".join(limit_errors))
 
         util.write_power_request_to_db(
             conn,
@@ -176,10 +183,12 @@ def power_request(
         conn.close()
 
     logger.info(
-        "Stored power request of blockchain_address=%s, assigned to sellers: %s",
+        "Stored power request of blockchain_address=%s from %s, assigned to sellers: %s",
         payload.blockchain_address,
+        time_steps[0],
         util.seller_shares(seller_trades),
     )
+    return {"accepted_from": time_steps[0]}
 
 
 @app.get("/power_request", status_code=status.HTTP_200_OK)

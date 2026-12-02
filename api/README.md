@@ -9,13 +9,14 @@ SPDX-License-Identifier: MIT
 FastAPI service under `./api/` with four endpoints:
 
 - `POST /power_request` — accepts up to four timeseries of a buyer, validates them, sums
-  them element-wise, assigns the result to the sellers the buyer was matched with in the
-  market, and persists it to SQLite.
-- `GET /power_request` — polled by the sellers: their share of every schedule they still
-  have to fulfil.
-- `POST /actual_schedule` — accepts the schedule actually driven by a seller,
-  validates it against its share of the stored request, persists it, and returns the
-  validation result.
+  them element-wise, and sets them as the buyer's schedule for these time steps, assigned
+  to the sellers the buyer was matched with in the market. The buyer has one valid
+  schedule value per time step and may change it until shortly before delivery.
+- `GET /power_request` — polled by the sellers: their share of every valid time step they
+  have not reported yet.
+- `POST /actual_schedule` — accepts the schedule actually driven by a seller, validates
+  it time step by time step against its share of the valid schedule, persists it, and
+  returns the validation result.
 - `POST /market_results` — accepts the trades of a market clearing from ASSUME and
   persists them.
 
@@ -59,8 +60,13 @@ Interactive API docs: `http://localhost:8000/docs`
 - **Authentication:** HTTP Basic Auth (username is ignored; password must match `POWER_REQUEST_PASSWORD`).
 - **Body:** the buyer's `blockchain_address`, the `trade_ids` the schedule is made up of, 1–4 optional series (`eeg`, `wholesale`,
   `community`, `home`) plus `time_steps`.
-- **Query parameter:** `is_real_world_test` (boolean, default `false`). When `true`, additional checks apply (see below).
-- **Response:** `204 No Content`.
+- **Query parameter:** `is_real_world_test` (boolean, default `false`). When `true`, time
+  steps that start within the next 15 minutes are fixed (see below).
+- **Response:** `200 OK` with the first time step that was taken over:
+
+```json
+{"accepted_from": "2026-05-08T12:00:00"}
+```
 
 ### Request body schema
 
@@ -84,9 +90,9 @@ Interactive API docs: `http://localhost:8000/docs`
 
 At least one series must be present. Each provided series must have the same length as `time_steps`.
 
-A request is identified by its trades and `time_steps`; no id of its own is assigned.
-The sellers get it by `GET /power_request` with their `trade_ids` and report back with
-them.
+A request has no id: it only sets the buyer's schedule for its `time_steps` (see
+[One valid schedule per time step](#one-valid-schedule-per-time-step)). The sellers get
+their share by `GET /power_request` and report back with their `trade_ids`.
 
 **Validation (always):**
 
@@ -101,8 +107,9 @@ them.
 **Validation (`is_real_world_test=true` only):**
 
 - The first `time_step` must align to a quarter-hour (`:00`, `:15`, `:30`, `:45`, seconds and microseconds zero).
-- If there is more than one step, the first step must be strictly before the last.
-- The first step must be more than 15 minutes in the future (relative to server time, using the request timezone when present).
+- At least one time step must start more than 15 minutes in the future (server time,
+  using the request timezone when present); the earlier ones are fixed and skipped, see
+  below. A request with only fixed time steps is rejected with `422`.
 
 ### Assignment to the sellers
 
@@ -121,35 +128,45 @@ The schedule is assigned from the market results stored by `POST /market_results
   `volume_kwh` of **these** trades (e.g. 1 kWh and 3 kWh → 25 % and 75 %). Other trades of the
   buyer are not considered.
 
+### One valid schedule per time step
+
+The buyer (same `blockchain_address`) has exactly one valid schedule value per time step.
+A request sets the values of its `time_steps` and replaces what earlier requests set for
+them; the other time steps of the earlier requests stay valid. So a buyer can send its
+schedule in parts and change it as often as it likes, as long as the time steps are not
+fixed yet:
+
+- **Real world** (`is_real_world_test=true`): a time step is fixed once it starts within
+  the next 15 minutes. Fixed time steps of a request are skipped and keep their valid
+  value; the response's `accepted_from` names the first time step taken over. Example: at
+  11:50, a request for 12:00–14:00 is taken over from 12:15, 12:00 keeps its value.
+- **Simulation** (`is_real_world_test=false`): the simulated time lies in the past, so
+  every time step can be changed at any time. Schedules a seller has already reported
+  keep the result they were measured with.
+
+Replacing is done on equal timestamps in canonical form, so the requests of a buyer need
+the same quarter-hour grid and the same timezone form (all naive or all with offset).
+
 ### Storage limits
 
-A schedule must not store more or faster than the trades it is made up of allow. The
-storage is empty at the start of the schedule (positive power charges, negative power
-discharges). With `volume_kwh` and `c_rate` of the trade (1 kWh at c-rate 1 = 1 kW),
-summed over the trades:
+The buyer's schedule must not store more or faster than its trades allow. Checked is the
+schedule as it would be valid after the request, over the whole delivery period of the
+request's trades, i.e. together with the valid time steps of earlier requests in that
+period. The storage is empty at the start of the period (positive power charges, negative
+power discharges). With `volume_kwh` and `c_rate` of the trades a time step is made up of
+(1 kWh at c-rate 1 = 1 kW), summed over these trades:
 
 - **Power:** in no time step may the schedule charge or discharge faster than
   `Σ volume × c_rate` (kW).
 - **Energy:** the stored energy (cumulative power × 15 min) may not fall below empty and
   may not exceed `Σ volume` kWh in any time step.
-- **End:** the storage has to be empty again at the end of the schedule, i.e. the schedule
-  discharges exactly what it charged.
+- **End:** the storage has to be empty again after the last valid time step, i.e. the
+  schedule discharges exactly what it charged.
 
 Charging losses are not considered. Otherwise the request is rejected with `422` and
 nothing is stored. The `actual_schedule` of each seller is checked against the power and
 energy limits of its own trades (see below); it does not have to end empty, a shortfall
-shows up as missing energy. Limits are not checked across different requests of the same
-buyer, each starts and ends empty.
-
-### Replacing an earlier request
-
-A new request replaces the buyer's earlier requests (same `blockchain_address`) where they
-overlap: their `time_steps` that the new request also covers are deleted, the other
-`time_steps` stay. A request that loses all its `time_steps` this way is deleted. With `is_real_world_test=true`, the checks above run first, so only
-`time_steps` more than 15 minutes in the future can be replaced.
-
-Overlap is detected on equal timestamps in canonical form, so requests on the same
-quarter-hour grid and in the same timezone form (both naive or both with offset) are needed.
+shows up as missing energy.
 
 ### SQLite persistence
 
@@ -157,8 +174,9 @@ On success, the request is stored in `DB_PATH`:
 
 - `power_requests`: one row per request (`id` as internal key, `buyer_address`,
   `requested_at` UTC timestamp, `is_real_world_test`).
-- `power_request_time_steps`: one row per timestep (`power_request_id`, `time_step`,
-  `power_rate_w`).
+- `power_request_time_steps`: one row per time step the request set and that is still
+  valid (`power_request_id`, `time_step`, `power_rate_w`). Per buyer and time step there
+  is at most one row; a request left without time steps is deleted.
 - `power_request_trades`: one row per trade the request is made up of
   (`power_request_id`, `trade_id`).
 
@@ -184,7 +202,7 @@ lexicographically also sorts them chronologically.
 | Status | When |
 | ------ | ---- |
 | `401` | Invalid HTTP Basic password |
-| `422` | Validation failed (body or `is_real_world_test` rules), or `trade_ids` unknown, not trades of the buyer, or not covering the period of the schedule, or the schedule exceeds the storage limits |
+| `422` | Validation failed (body or `is_real_world_test` rules, e.g. all time steps fixed), or `trade_ids` unknown, not trades of the buyer, or not covering the taken-over time steps, or the resulting schedule exceeds the storage limits |
 | `500` | `POWER_REQUEST_PASSWORD` not configured, or SQLite read/persist failed |
 
 ## Example: build a request with pandas
@@ -246,23 +264,22 @@ curl -u brp:secret \
 
 ## Endpoint: `GET /power_request`
 
-Polled by the sellers (e.g. every 30 s) to learn which schedules they have to fulfil.
+Polled by the sellers (e.g. every 30 s) to learn what they have to drive.
 
 - **Authentication:** HTTP Basic Auth (username is ignored; password must match `POWER_REQUEST_PASSWORD`).
 - **Query parameter:** `blockchain_address` of the seller.
-- **Response:** `200 OK` with a list of every schedule assigned to the seller that it has not
-  yet validly reported via `POST /actual_schedule`. The same schedule is returned on every
-  poll until then, so use `trade_ids` and the first `time_step` to recognise schedules you
-  already know (together they identify a schedule).
-  Schedules sent with `is_real_world_test=true` are left out once their last time step is
-  over (server time, using the schedule's timezone when present). Simulated schedules lie in
-  the past on purpose and stay in the list until they are reported or their market period
-  is cleared again (see `POST /market_results`).
+- **Response:** `200 OK` with the valid time steps assigned to the seller that it has not
+  yet validly reported via `POST /actual_schedule`, one entry per set of `trade_ids`.
+  Since buyers may change their schedule until shortly before delivery, the values can
+  change between two polls; always drive the latest ones. A time step disappears once it
+  is reported. Time steps sent with `is_real_world_test=true` are left out once they are
+  over (server time, using the schedule's timezone when present). Simulated time steps
+  lie in the past on purpose and stay in the list until they are reported or their
+  market period is cleared again (see `POST /market_results`).
 
-`trade_ids` are the seller's trades this schedule was assigned from; the seller has to
-send exactly these, with the same `time_steps`, back to `POST /actual_schedule`. A trade
-may appear in several schedules, for different parts of its delivery period. `power_rate_w` is the seller's share
-of the requested power (W):
+`trade_ids` are the seller's trades these time steps were assigned from; the seller
+reports with exactly these to `POST /actual_schedule`. `time_steps` are sorted, but need
+not be contiguous. `power_rate_w` is the seller's share of the requested power (W):
 
 ```json
 [
@@ -287,10 +304,10 @@ curl -u seller:secret "http://localhost:8000/power_request?blockchain_address=0x
 ## Endpoint: `POST /actual_schedule`
 
 Reported by a seller after driving its share of a schedule. The service validates the
-actually driven schedule against the seller's share of the original request, stores it,
-and returns the validation result synchronously. The request is found by the `trade_ids`
-and the first of the `time_steps`: a trade belongs to exactly one buyer, and a buyer has at
-most one request per time step.
+actually driven schedule time step by time step against the seller's share of the
+buyer's schedule valid at that time step, stores it, and returns the validation result
+synchronously. A seller may report any time steps within the delivery period of its
+trades, in one or several reports (e.g. every hour), but each time step only once.
 
 - **Authentication:** HTTP Basic Auth (username is ignored; password must match `POWER_REQUEST_PASSWORD`).
 - **Body:** the seller's `blockchain_address`, `trade_ids`, `time_steps`, and `power_rate_w` (equal lengths).
@@ -307,9 +324,13 @@ most one request per time step.
 }
 ```
 
-`trade_ids` and `time_steps` must be exactly the ones handed out to this seller by
-`GET /power_request` (otherwise `valid: false`); `time_steps` must denote the same instants
-as the stored ones.
+- `trade_ids` are the seller's trades as handed out by `GET /power_request`: all must be
+  trades of this seller with the same buyer, and their delivery period must cover the
+  `time_steps`. If the buyer's valid schedule assigned a time step to the seller from other
+  trades, the report is invalid.
+- `time_steps` must be strictly increasing and not reported before (for these
+  `trade_ids`). A time step for which the buyer has no valid schedule counts as requested
+  0 W.
 
 The comparison is made on the canonical form described above, not on the raw text, so any
 ISO 8601 spelling of the right instant is accepted — `T` or a space as separator, and any
@@ -328,34 +349,39 @@ On success:
 }
 ```
 
-On business-validation failure (no request for these `trade_ids` and `time_steps`, request not assigned to this seller,
-`trade_ids` mismatch, `time_steps` mismatch, power or energy above what the seller's trades
-allow) — still `200 OK`:
+On business-validation failure (unknown trades, trades not of this seller or of several
+buyers, time steps outside the delivery period or already reported, time steps assigned
+from other trades, power or energy above what the seller's trades allow) — still
+`200 OK`:
 
 ```json
 {
   "valid": false,
-  "errors": ["time_steps mismatch: expected [...], got [...]."]
+  "errors": ["Time steps already reported: [...]."]
 }
 ```
 
-`missing_energy_wh` is the missing discharge energy (Wh) summed over timesteps where the
-seller's share of the requested power is negative and the actual power is below it
-(see `calc_missing_energy_timeseries` in `util.py`).
+`missing_energy_wh` is the missing discharge energy (Wh) summed over the reported time
+steps where the seller's share of the requested power is negative and the actual power
+is below it (see `missing_energy_wh` in `util.py`). The power and energy limits are
+checked together with the time steps the seller reported before for these trades.
 
 ### SQLite persistence
 
 What gets stored in the table `reported_schedules` at `DB_PATH` depends on the validation
 outcome:
 
-- **Valid:** one row per timestep, with `time_step`, `power_rate_w` (actual), and the
-  per-timestep `missing_energy_wh`.
-- **Invalid** (no matching request, not assigned to this seller, `trade_ids` mismatch,
-  `time_steps` mismatch, storage limits exceeded): a single summary row with
-  `time_step`/`power_rate_w`/`missing_energy_wh` set to `NULL` and `validation_errors` filled in.
+- **Valid:** one row per time step, with `time_step`, `power_rate_w` (actual),
+  `requested_power_rate_w` (the seller's share it was measured against, as valid when
+  reported) and the per-timestep `missing_energy_wh`.
+- **Invalid:** a single summary row with `time_step`/`power_rate_w`/
+  `requested_power_rate_w`/`missing_energy_wh` set to `NULL` and `validation_errors`
+  filled in.
 
-All rows have `power_request_id` (internal, `NULL` if no request matched), `seller_address`,
-`trade_ids` as JSON list, `received_at` (UTC timestamp of this submission), and `valid`.
+All rows have `seller_address`, `trade_ids` as sorted JSON list, `received_at` (UTC
+timestamp of this submission), and `valid`. Reports are kept when the buyer changes its
+schedule afterwards; they are only deleted with their market result (see
+`POST /market_results`).
 
 ### Error responses
 
@@ -363,7 +389,7 @@ All rows have `power_request_id` (internal, `NULL` if no request matched), `sell
 | ------ | ---- |
 | `401` | Invalid HTTP Basic password |
 | `422` | Body does not match the schema (e.g. `power_rate_w`/`time_steps` length mismatch) |
-| `200` with `valid: false` | No request for these `trade_ids` and `time_steps`, not assigned to this seller, `trade_ids` mismatch, `time_steps` mismatch, storage limits exceeded, or an unparseable timestamp |
+| `200` with `valid: false` | See above, or an unparseable timestamp |
 | `500` | SQLite read/persist failed |
 
 ### curl example
@@ -441,9 +467,9 @@ above.
 
 A result for a `market_id` and delivery `start_time` that is already stored (e.g. from a
 re-run of the simulation) is replaced, not added to, also if the new result has no
-trades. The power requests made up of the old trades are deleted with it, since
-their assignment is outdated; buyers have to send them again. Deletes and insert happen in
-one transaction.
+trades. Everything that belongs to the old trades is reset with it: the buyers'
+schedules made up of them and the schedules the sellers reported for them. Buyers and
+sellers have to send them again. Deletes and insert happen in one transaction.
 
 ### Error responses
 

@@ -100,11 +100,12 @@ class PowerRequestPayload(BaseModel):
 class ActualSchedulePayload(BaseModel):
     """Schedule actually driven by a seller, sent back for validation.
 
-    The requested schedule is found by the seller's trade_ids and the time_steps."""
+    Every time step is measured against the seller's share of the buyer's schedule
+    valid at that time step."""
 
     # identifies the seller; its share of the request is validated
     blockchain_address: str
-    # trades of this seller the requested schedule was assigned from
+    # trades of this seller the time steps were assigned from
     trade_ids: list[UUID]
     time_steps: list[str] = Field(min_length=1)
     power_rate_w: list[FiniteFloat]
