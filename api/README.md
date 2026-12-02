@@ -97,18 +97,18 @@ their share by `GET /power_request` and report back with their `trade_ids`.
 **Validation (always):**
 
 - `time_steps` must be ISO 8601 datetimes, strictly increasing, with no duplicates.
-  Ordering is checked on the parsed datetimes, so it holds across differing UTC offsets.
+  Ordering is checked on the parsed datetimes in UTC, so it holds across differing
+  offsets (see [Time zone](#time-zone-all-times-are-utc)).
 - Consecutive `time_steps` must be exactly 15 minutes apart.
 - At least one series must be present.
 - Series values must be finite numbers (`NaN` and `Infinity` are rejected).
-- Do not mix timezone-aware and timezone-naive values in one request.
 - Series lengths must match `time_steps` (enforced by Pydantic and again in the handler).
 
 **Validation (`is_real_world_test=true` only):**
 
 - The first `time_step` must align to a quarter-hour (`:00`, `:15`, `:30`, `:45`, seconds and microseconds zero).
-- At least one time step must start more than 15 minutes in the future (server time,
-  using the request timezone when present); the earlier ones are fixed and skipped, see
+- At least one time step must start more than 15 minutes in the future (UTC); the
+  earlier ones are fixed and skipped, see
   below. A request with only fixed time steps is rejected with `422`.
 
 ### Assignment to the sellers
@@ -144,8 +144,8 @@ fixed yet:
   every time step can be changed at any time. Schedules a seller has already reported
   keep the result they were measured with.
 
-Replacing is done on equal timestamps in canonical form, so the requests of a buyer need
-the same quarter-hour grid and the same timezone form (all naive or all with offset).
+Replacing is done on equal instants (UTC), so the requests of a buyer need the same
+quarter-hour grid.
 
 ### Storage limits
 
@@ -184,18 +184,20 @@ Shares and storage limits of the sellers are derived from the `trades` table. Al
 written in one transaction; if it fails, nothing is stored. The internal `id` never leaves
 the service.
 
-### Canonical timestamp form
+### Time zone: all times are UTC
 
-`time_steps` are normalised before they are stored and handed out, so that one instant has
-exactly one spelling:
+All times of the service are UTC, in every endpoint (`time_steps`, `start_time`,
+`end_time`) and for the 15-minute rule of real-world schedules, whatever time zone the
+server runs in:
 
-- Timezone-aware values are converted to UTC and rendered as ISO 8601 with an explicit
-  `+00:00` offset (`2026-05-08T10:00:00+00:00`).
-- Timezone-naive values stay naive (`2026-05-08T12:00:00`); their zone is unknown and is
-  not invented.
+- Values **without offset** are read as UTC (`2026-05-08T12:00:00` = 12:00 UTC). Send
+  local times only with their offset.
+- Values **with offset** are converted to UTC (`2026-05-08T14:00:00+02:00` and
+  `2026-05-08T12:00:00Z` = 12:00 UTC).
 
-Because the form is ISO 8601 with a uniform offset, sorting the stored strings
-lexicographically also sorts them chronologically.
+Both may be mixed. The service stores and hands out every time as UTC in ISO 8601
+without offset (`2026-05-08T12:00:00`), so one instant has exactly one spelling, and
+sorting the strings also sorts them chronologically.
 
 ### Error responses
 
@@ -273,7 +275,7 @@ Polled by the sellers (e.g. every 30 s) to learn what they have to drive.
   Since buyers may change their schedule until shortly before delivery, the values can
   change between two polls; always drive the latest ones. A time step disappears once it
   is reported. Time steps sent with `is_real_world_test=true` are left out once they are
-  over (server time, using the schedule's timezone when present). Simulated time steps
+  over (UTC). Simulated time steps
   lie in the past on purpose and stay in the list until they are reported or their
   market period is cleared again (see `POST /market_results`).
 
@@ -332,7 +334,7 @@ trades, in one or several reports (e.g. every hour), but each time step only onc
   `trade_ids`). A time step for which the buyer has no valid schedule counts as requested
   0 W.
 
-The comparison is made on the canonical form described above, not on the raw text, so any
+The comparison is made in UTC (see [Time zone](#time-zone-all-times-are-utc)), not on the raw text, so any
 ISO 8601 spelling of the right instant is accepted — `T` or a space as separator, and any
 UTC offset. A timestamp that cannot be parsed as ISO 8601 is reported as a validation
 error (`200 OK` with `valid: false`), not as a `422`.
@@ -462,8 +464,8 @@ may store at the seller, `c_rate` (default 1) the charge/discharge power in rela
 
 Each trade is stored as one row in the table `trades` (`trade_id`, `market_id`,
 `start_time`, `end_time`, `buyer_address`, `seller_address`, `volume_kwh`, `price`,
-`c_rate`, `received_at`). `start_time`/`end_time` use the canonical timestamp form described
-above.
+`c_rate`, `received_at`). `start_time`/`end_time` are stored as UTC, see
+[Time zone](#time-zone-all-times-are-utc) above.
 
 A result for a `market_id` and delivery `start_time` that is already stored (e.g. from a
 re-run of the simulation) is replaced, not added to, also if the new result has no

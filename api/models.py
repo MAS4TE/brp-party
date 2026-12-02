@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 from pydantic import (
     BaseModel,
@@ -16,6 +16,18 @@ from pydantic import (
 
 SERIES_NAMES = ("eeg", "wholesale", "community", "home")
 TIME_STEP = timedelta(minutes=15)
+
+
+def to_utc(value: datetime) -> datetime:
+    """All times of the service are UTC: a value without offset is read as UTC, a
+    value with offset is converted to UTC. Returns a timezone-aware UTC datetime."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _check_trade_ids(value: list[UUID]) -> list[UUID]:
@@ -44,21 +56,17 @@ class PowerRequestPayload(BaseModel):
     @field_validator("time_steps")
     @classmethod
     def _check_time_steps_sorted(cls, value: list[datetime]) -> list[datetime]:
-        """Run after parsing, so the comparison is on real datetimes rather than on the
-        raw strings — otherwise ordering would be decided lexicographically and mixing
-        tz-aware with tz-naive values would go unnoticed."""
+        """Run after parsing and on UTC, so the comparison is on real instants rather
+        than on the raw strings — otherwise ordering would be decided lexicographically.
+        Returns the time steps as UTC."""
+        value = [to_utc(step) for step in value]
         for prev, cur in zip(value, value[1:]):
-            try:
-                if cur <= prev:
-                    raise ValueError(
-                        "time_steps must be strictly increasing (sorted ascending, no duplicates)."
-                    )
-                if cur - prev != TIME_STEP:
-                    raise ValueError("time_steps must be exactly 15 minutes apart.")
-            except TypeError as exc:
+            if cur <= prev:
                 raise ValueError(
-                    "time_steps must be comparable datetimes (do not mix tz-aware and tz-naive values)."
-                ) from exc
+                    "time_steps must be strictly increasing (sorted ascending, no duplicates)."
+                )
+            if cur - prev != TIME_STEP:
+                raise ValueError("time_steps must be exactly 15 minutes apart.")
         return value
 
     @field_validator("time_steps", mode="before")
@@ -146,6 +154,11 @@ class MarketResultsPayload(BaseModel):
     start_time: datetime
     end_time: datetime
     trades: list[Trade]
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _to_utc(cls, value: datetime) -> datetime:
+        return to_utc(value)
 
     @model_validator(mode="after")
     def _check_period_and_trade_ids(self) -> "MarketResultsPayload":

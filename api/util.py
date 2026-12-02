@@ -19,6 +19,8 @@ from models import (
     ActualSchedulePayload,
     MarketResultsPayload,
     PowerRequestPayload,
+    to_utc,
+    utc_now,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,10 +44,11 @@ def canonical_time_steps(time_steps: Sequence[datetime | str]) -> list[str]:
 
     Accepts datetimes as well as strings in any ISO 8601 spelling (``T`` or a space as
     separator, any offset); accepting all of them is what makes comparisons independent
-    of how the sender wrote them. Timezone-aware values are converted to UTC so that two
-    spellings of the same instant produce the same string. Naive values stay naive:
-    their zone is unknown and must not be invented. The result is ISO 8601, so sorting
-    the strings lexicographically also sorts them chronologically.
+    of how the sender wrote them. All times are UTC: values with an offset are
+    converted to UTC, values without one are read as UTC. The result is UTC in
+    ISO 8601 without offset (``2026-05-08T10:00:00``), so two spellings of the same
+    instant produce the same string, and sorting the strings lexicographically also
+    sorts them chronologically.
 
     Raises ValueError naming the offending value if a string is not ISO 8601.
     """
@@ -58,10 +61,13 @@ def canonical_time_steps(time_steps: Sequence[datetime | str]) -> list[str]:
                 raise ValueError(
                     f"time_steps contains a value that is not an ISO 8601 datetime: {step!r}."
                 ) from exc
-        if step.tzinfo is not None:
-            step = step.astimezone(timezone.utc)
-        canonical.append(step.isoformat())
+        canonical.append(to_utc(step).replace(tzinfo=None).isoformat())
     return canonical
+
+
+def parse_utc(time_step: str) -> datetime:
+    """A time step in canonical form as timezone-aware UTC datetime."""
+    return to_utc(datetime.fromisoformat(time_step))
 
 
 def aggregate_power_series(
@@ -92,8 +98,8 @@ def first_changeable_step(
 ) -> int | None:
     """Index of the first time step a request may still set, None if there is none.
 
-    Real world: time steps that start more than ``LOCK_AHEAD`` from now; the earlier
-    ones are fixed and stay as they are. Simulation: every time step, the simulated
+    Real world: time steps that start more than ``LOCK_AHEAD`` from now (UTC); the
+    earlier ones are fixed and stay as they are. Simulation: every time step, the simulated
     time lies in the past on purpose.
 
     Raises ValueError if a real-world schedule does not start at a quarter hour.
@@ -104,9 +110,9 @@ def first_changeable_step(
         raise ValueError(
             "start_time must be aligned to a quarter-hour (:00, :15, :30, :45)."
         )
+    now = utc_now()
     for index, step in enumerate(time_steps):
-        now = datetime.now(tz=step.tzinfo) if step.tzinfo else datetime.now()
-        if step > now + LOCK_AHEAD:
+        if to_utc(step) > now + LOCK_AHEAD:
             return index
     return None
 
@@ -254,15 +260,9 @@ def _delete_power_requests(conn: sqlite3.Connection, request_ids: list[int]) -> 
 
 def _is_covered(start_time: str, end_time: str, time_steps: Sequence[str]) -> bool:
     """Whether all time_steps (each lasting TIME_STEP) lie in [start_time, end_time)."""
-    try:
-        return datetime.fromisoformat(start_time) <= datetime.fromisoformat(
-            time_steps[0]
-        ) and datetime.fromisoformat(
-            time_steps[-1]
-        ) + TIME_STEP <= datetime.fromisoformat(end_time)
-    except TypeError:
-        # tz-aware schedule vs. tz-naive market result (or vice versa)
-        return False
+    return parse_utc(start_time) <= parse_utc(time_steps[0]) and parse_utc(
+        time_steps[-1]
+    ) + TIME_STEP <= parse_utc(end_time)
 
 
 def find_seller_trades(
@@ -310,8 +310,8 @@ def find_seller_trades(
     # all periods cover the schedule, so they overlap; the common part is the period
     # the buyer's storage is limited by these trades
     period = (
-        max(periods, key=lambda p: datetime.fromisoformat(p[0]))[0],
-        min(periods, key=lambda p: datetime.fromisoformat(p[1]))[1],
+        max(periods, key=lambda p: parse_utc(p[0]))[0],
+        min(periods, key=lambda p: parse_utc(p[1]))[1],
     )
     return seller_trades, period
 
@@ -372,7 +372,7 @@ def check_buyer_schedule(
             )
         steps[step] = (power, *request_limits[request_id])
 
-    ordered = sorted(steps.items(), key=lambda item: datetime.fromisoformat(item[0]))
+    ordered = sorted(steps.items(), key=lambda item: parse_utc(item[0]))
     return check_storage_limits(
         [power for _, (power, _, _) in ordered],
         [volume for _, (_, volume, _) in ordered],
@@ -551,8 +551,8 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
     """The valid time steps assigned to the seller that it has not validly reported
     yet, scaled to the seller's share, one entry per set of trades.
 
-    Real-world time steps that are over are left out; simulated ones lie in the past
-    on purpose and stay until they are reported.
+    Real-world time steps that are over (UTC) are left out; simulated ones lie in the
+    past on purpose and stay until they are reported.
     """
     requests = conn.execute(
         """
@@ -566,6 +566,7 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
         (seller_address,),
     ).fetchall()
 
+    now = utc_now()
     open_steps: dict[tuple[str, ...], dict[str, float]] = {}
     for request_id, is_real_world_test in requests:
         seller_trades = _request_seller_trades(conn, request_id)
@@ -582,17 +583,13 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
             if step in reported:
                 continue
             if is_real_world_test:
-                start = datetime.fromisoformat(step)
-                now = datetime.now(tz=start.tzinfo) if start.tzinfo else datetime.now()
-                if start + TIME_STEP <= now:
+                if parse_utc(step) + TIME_STEP <= now:
                     continue
             open_steps.setdefault(trade_ids, {})[step] = power * share
 
     open_schedules = []
     for trade_ids, steps in open_steps.items():
-        ordered = sorted(
-            steps.items(), key=lambda item: datetime.fromisoformat(item[0])
-        )
+        ordered = sorted(steps.items(), key=lambda item: parse_utc(item[0]))
         open_schedules.append(
             {
                 "trade_ids": list(trade_ids),
@@ -600,7 +597,7 @@ def get_open_schedules(conn: sqlite3.Connection, seller_address: str) -> list[di
                 "power_rate_w": [power for _, power in ordered],
             }
         )
-    open_schedules.sort(key=lambda s: datetime.fromisoformat(s["time_steps"][0]))
+    open_schedules.sort(key=lambda s: parse_utc(s["time_steps"][0]))
     return open_schedules
 
 
@@ -714,9 +711,9 @@ def validate_actual_schedule(
     # validation outcome, not a server error.
     try:
         actual_time_steps = canonical_time_steps(payload.time_steps)
-        parsed = [datetime.fromisoformat(step) for step in actual_time_steps]
+        parsed = [parse_utc(step) for step in actual_time_steps]
         is_increasing = all(b > a for a, b in zip(parsed, parsed[1:]))
-    except (ValueError, TypeError) as exc:
+    except ValueError as exc:
         return invalid([str(exc)])
     if not is_increasing:
         return invalid(["time_steps must be strictly increasing."])
@@ -763,9 +760,7 @@ def validate_actual_schedule(
         {trade_id: (trades[trade_id][2], trades[trade_id][3]) for trade_id in trade_ids}
     )
     all_steps = {**reported, **dict(zip(actual_time_steps, payload.power_rate_w))}
-    ordered = sorted(
-        all_steps.items(), key=lambda item: datetime.fromisoformat(item[0])
-    )
+    ordered = sorted(all_steps.items(), key=lambda item: parse_utc(item[0]))
     errors.extend(
         check_storage_limits(
             [power for _, power in ordered],
